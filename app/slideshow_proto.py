@@ -112,6 +112,10 @@ class Config:
     clip_lufs: float = -18.0  # sound of video clips
     clip_music: float = 0.25  # music level while a clip with sound plays (0..1)
     end_fade: float = 2.5     # sound fade at the very end (s)
+    warmth: float = 0.0       # warm, slightly faded colours (0..1)
+    grain: float = 0.0        # fine film grain (0..1)
+    vignette: float = 0.0     # darker corners (0..1)
+    light_leak: float = 0.0   # warm glow drifting across the picture at section changes (0..1)
     bitrate: int = 16         # video quality, Mbit/s
 
 
@@ -143,6 +147,15 @@ SETTINGS = [
     ("gap", "Layout", "Gap between paired photos", "num", 0, 60, 2, "In pixels."),
     ("group_faces", "Layout", "Treat as group photo from", "num", 2, 30, 1,
      "Number of people from which a photo only zooms gently, so nobody is cut off."),
+    ("warmth", "Warm look", "Warmer colours", "pct", 0, 1, 0.05,
+     "Warmer, slightly faded colours, like an old photo print. 0 is off; about 50 % is a gentle start."),
+    ("grain", "Warm look", "Film grain", "pct", 0, 1, 0.05,
+     "Fine, moving grain like analogue film. About 30 to 40 % stays subtle on a big screen."),
+    ("vignette", "Warm look", "Soft vignette", "pct", 0, 1, 0.05,
+     "Slightly darker corners that draw the eye to the middle. About 40 %."),
+    ("light_leak", "Warm look", "Light leaks at section changes", "pct", 0, 1, 0.05,
+     "A warm glow drifts across the picture as a new section begins, like light leaking into an old "
+     "film camera. About 50 %."),
     ("music_lufs", "Sound", "Music loudness", "num", -30, -8, 1, "LUFS. All songs are matched to this."),
     ("clip_lufs", "Sound", "Loudness of video clip sound", "num", -30, -8, 1, "LUFS."),
     ("clip_music", "Sound", "Music while a clip plays", "pct", 0, 1, 0.05,
@@ -1186,6 +1199,103 @@ def open_writer(path: Path, cfg: Config, encoder: str):
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
+LOOK_KEYS = ("warmth", "grain", "vignette", "light_leak")
+LEAK_COLOURS = [(70, 150, 255), (50, 100, 255), (110, 120, 255), (90, 190, 255)]  # BGR: amber, orange, rose, gold
+
+
+def leak_starts(slides: list[Slide]) -> list:
+    """(time, seed) of every section change except the intro: where a light leak plays."""
+    out = []
+    for i, sl in enumerate(slides):
+        if (i == 0 or sl.section != slides[i - 1].section) and sl.section != "_intro":
+            seed = int(hashlib.sha1(sl.section.encode()).hexdigest()[:8], 16)
+            out.append((sl.start, seed))
+    return out
+
+
+class Look:
+    """The warm look, applied to each finished frame: colour grade, vignette, light leaks, grain.
+    Everything depends only on the frame number and the slides, so separately rendered parts match."""
+    GRAIN_FRAMES = 6
+
+    def __init__(self, cfg: Config, slides: list[Slide]):
+        self.cfg, W, H = cfg, cfg.width, cfg.height
+        self.on = any(getattr(cfg, k) > 0 for k in LOOK_KEYS)
+        self.lut = None
+        if cfg.warmth > 0:
+            w, x = cfg.warmth, np.arange(256, dtype=np.float32) / 255
+            chans = []
+            for gain, lift in ((1 - 0.10 * w, 0.020 * w), (1 + 0.02 * w, 0.035 * w), (1 + 0.07 * w, 0.045 * w)):
+                y = np.clip(x * gain, 0, 1)
+                y = lift + y * (1 - 0.025 * w - lift)  # faded blacks, softer highlights
+                chans.append(np.clip(np.round(y * 255), 0, 255))
+            self.lut = np.stack(chans, -1).astype(np.uint8).reshape(1, 256, 3)
+        self.vig = None
+        if cfg.vignette > 0:
+            yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+            r = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / math.sqrt(2)
+            u = np.clip((r - 0.3) / 0.7, 0, 1)
+            vig = np.round(255 * (1 - 0.55 * cfg.vignette * u * u * (3 - 2 * u))).astype(np.uint8)
+            self.vig = cv2.merge([vig, vig, vig])  # 8-bit, so applying it is one fast multiply
+        self.bank = []
+        if cfg.grain > 0:
+            rng = np.random.default_rng(1)
+            for _ in range(self.GRAIN_FRAMES):
+                g = cv2.GaussianBlur(rng.standard_normal((H, W), dtype=np.float32), (0, 0), max(0.5, 0.7 * H / 1080))
+                self.bank.append(np.clip(g * (40 / max(g.std(), 1e-6)), -127, 127).astype(np.int8))
+            # grain strength by brightness: strongest in the midtones, like film
+            lum = np.arange(256, dtype=np.float32) / 255
+            self.wlut = ((0.35 + 2.6 * lum * (1 - lum)) * 0.22 * cfg.grain).reshape(1, 256).astype(np.float32)
+        self.leaks = leak_starts(slides) if cfg.light_leak > 0 else []
+
+    def leak(self, t: float):
+        """The light-leak layer at time t (H x W x 3, 0..255), or None."""
+        cfg, W, H = self.cfg, self.cfg.width, self.cfg.height
+        span = cfg.fade + 2.6
+        hits = [(s, seed) for s, seed in self.leaks if s - 0.4 <= t < s - 0.4 + span]
+        if not hits:
+            return None
+        w, h = max(16, W // 16), max(9, H // 16)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        xx, yy = xx / w, yy / h
+        layer = np.zeros((h, w, 3), np.float32)
+        for s, seed in hits:
+            p = (t - (s - 0.4)) / span
+            env = math.sin(math.pi * p) ** 2 * (1 - 0.3 * p)
+            rnd = np.random.default_rng(seed)
+            side = 1 if rnd.random() < 0.5 else -1
+            y0 = rnd.uniform(0.25, 0.75)
+            colour = np.array(LEAK_COLOURS[rnd.integers(len(LEAK_COLOURS))], np.float32)
+            cx = 0.5 - side * (0.85 - 0.8 * p)  # drifts in from one side towards the middle
+            edge = np.clip(0.5 + side * (0.5 - xx), 0, 1) ** 2  # the side it comes from glows a little
+            glow = 0.25 * edge
+            for size, gain, dy in ((0.9, 0.7, 0.0), (0.35, 0.55, rnd.uniform(-0.2, 0.2))):
+                d = ((xx - cx) * 16 / 9 / (size * 0.75)) ** 2 + ((yy - y0 - dy) / (size * 1.5)) ** 2
+                glow = glow + np.exp(-d) * gain
+            layer += (glow * env)[..., None] * colour
+        layer = np.clip(layer * (0.75 * cfg.light_leak), 0, 255).astype(np.uint8)
+        return cv2.resize(layer, (W, H), interpolation=cv2.INTER_LINEAR)
+
+    def apply(self, img, t: float, n: int):
+        """All in 8-bit OpenCV operations, which are many times faster than float numpy here."""
+        if self.lut is not None:
+            img = cv2.LUT(img, self.lut)
+        if self.vig is not None:
+            img = cv2.multiply(img, self.vig, scale=1 / 255)
+        leak = self.leak(t) if self.leaks else None
+        if leak is not None:  # screen blend: 1 - (1 - a)(1 - b)
+            img = cv2.bitwise_not(cv2.multiply(cv2.bitwise_not(img), cv2.bitwise_not(leak), scale=1 / 255))
+        if self.bank:
+            g = self.bank[(n * 5) % len(self.bank)]
+            flip = (n // len(self.bank)) % 4
+            if flip:
+                g = cv2.flip(g, {1: 0, 2: 1, 3: -1}[flip])
+            weight = cv2.LUT(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), self.wlut)
+            g = cv2.multiply(g, weight, dtype=cv2.CV_32F)
+            img = cv2.add(img, cv2.merge([g, g, g]), dtype=cv2.CV_8U)
+        return img
+
+
 def render(slides: list[Slide], cfg: Config, out: Path, encoder: str, font: str | None,
            t0: float = 0.0, t1: float | None = None, total: float | None = None, label: str = "",
            on_frame=None):
@@ -1196,6 +1306,7 @@ def render(slides: list[Slide], cfg: Config, out: Path, encoder: str, font: str 
     proc = open_writer(out, cfg, encoder)
     pool = ThreadPoolExecutor(max_workers=2)
     jobs = {}
+    look = Look(cfg, slides)
 
     def renderer(i):
         for j in (i, i + 1, i + 2):  # decode upcoming photos in the background
@@ -1220,6 +1331,8 @@ def render(slides: list[Slide], cfg: Config, out: Path, encoder: str, font: str 
             if len(frames) == 2:
                 a = ease((t - slides[active[1]].start) / cfg.fade)
                 img = cv2.addWeighted(frames[0], 1 - a, frames[1], a, 0)
+            if look.on:
+                img = look.apply(img, t, n)
             g = min(1.0, t / 0.6, (total - t) / 0.8)  # fade from / to black
             if g < 1:
                 img = cv2.convertScaleAbs(img, alpha=max(g, 0.0))
@@ -1258,7 +1371,8 @@ def movie_parts(plan: Plan, cfg: Config, encoder: str, font: str | None) -> list
     measured from the part's own start, so moving or changing other sections doesn't touch it."""
     secs = plan.sections
     bounds = [0.0] + [x.start + cfg.fade for x in secs[1:]] + [plan.total]
-    settings = {k: v for k, v in vars(cfg).items()}
+    # the look's settings only count when they are on, so parts rendered before they existed stay valid
+    settings = {k: v for k, v in vars(cfg).items() if v or k not in LOOK_KEYS}
     font_sig = stamp(font or cfg.font) if (font or cfg.font) else None
     parts = []
     for i, sec in enumerate(secs):
@@ -1268,6 +1382,7 @@ def movie_parts(plan: Plan, cfg: Config, encoder: str, font: str | None) -> list
         for k in idx:
             sl = plan.slides[k]
             slides.append({
+                **({"section": sl.section} if cfg.light_leak > 0 else {}),  # picks the leak's colour and path
                 "t": round(sl.start - b0, 4), "dur": round(sl.dur, 4), "title": sl.title, "sub": sl.subtitle,
                 "card": sl.card, "logo": stamp(sl.logo) if sl.logo else None,
                 "panels": [{"file": stamp(pn.photo.path), "mode": pn.mode, "slot": [pn.x, pn.w, pn.h],

@@ -53,7 +53,8 @@ A project is a normal folder you can keep anywhere, move, back up or copy to ano
   drag them into "Left out" to drop them, click one to adjust how it moves. Clips can be trimmed.
 - **Music**: click anywhere on the timeline to hear the finished mix from there. "Suggest songs"
   picks songs that fit the sections; drag songs to reorder or to use / not use them.
-- **Settings**: timing, titles, motion, sound, resolution.
+- **Settings**: timing, titles, motion, the warm look (warmer colours, film grain, vignette, light
+  leaks at section changes), sound, resolution.
 - **Render movie**: only sections that changed are rendered again. **Save movie …** copies the
   movie to a folder of your choice.
 
